@@ -1,4 +1,4 @@
-const TTL_SECONDS = 86400;
+const TTL_SECONDS = 315360000; // 10 years; effective revocation = reset the bot token in Discord
 const CODE_TTL_SECONDS = 300;
 
 const kv = await Deno.openKv();
@@ -128,6 +128,19 @@ async function checkClient(clientId: string, redirectUri: string): Promise<boole
   } catch { return false; }
 }
 
+async function readParams(req: Request): Promise<Record<string, string>> {
+  const ct = req.headers.get("content-type") ?? "";
+  const out: Record<string, string> = {};
+  if (ct.includes("application/x-www-form-urlencoded")) {
+    const f = await req.formData();
+    for (const [k, v] of f.entries()) out[k] = String(v);
+  } else {
+    const j = await req.json().catch(() => ({}));
+    for (const [k, v] of Object.entries(j ?? {})) out[k] = String(v ?? "");
+  }
+  return out;
+}
+
 Deno.serve(async (req) => {
   const url = new URL(req.url);
   const origin = url.origin;
@@ -145,7 +158,7 @@ Deno.serve(async (req) => {
       token_endpoint: origin + "/token",
       registration_endpoint: origin + "/register",
       response_types_supported: ["code"],
-      grant_types_supported: ["authorization_code"],
+      grant_types_supported: ["authorization_code", "refresh_token"],
       code_challenge_methods_supported: ["S256", "plain"],
       token_endpoint_auth_methods_supported: ["none"],
     });
@@ -156,7 +169,7 @@ Deno.serve(async (req) => {
     const uris = (Array.isArray(body.redirect_uris) ? body.redirect_uris : []).filter((u: unknown) => typeof u === "string" && isValidUri(u));
     if (!uris.length) return Response.json({ error: "invalid_redirect_uri" }, { status: 400 });
     const clientId = await seal({ type: "client", uris });
-    return Response.json({ client_id: clientId, redirect_uris: uris, grant_types: ["authorization_code"], response_types: ["code"], token_endpoint_auth_method: "none" }, { status: 201 });
+    return Response.json({ client_id: clientId, redirect_uris: uris, grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" }, { status: 201 });
   }
 
   if (url.pathname === "/authorize" && req.method === "GET") {
@@ -212,26 +225,35 @@ Deno.serve(async (req) => {
   }
 
   if (url.pathname === "/token" && req.method === "POST") {
-    const ct = req.headers.get("content-type") ?? "";
-    let code = "", verifier = "", redirectUri = "";
-    if (ct.includes("application/x-www-form-urlencoded")) {
-      const f = await req.formData();
-      code = String(f.get("code") ?? "");
-      verifier = String(f.get("code_verifier") ?? "");
-      redirectUri = String(f.get("redirect_uri") ?? "");
-    } else {
-      const j = await req.json().catch(() => ({}));
-      code = String(j.code ?? "");
-      verifier = String(j.code_verifier ?? "");
-      redirectUri = String(j.redirect_uri ?? "");
-    }
+    const p = await readParams(req);
+    const grantType = p.grant_type || "authorization_code";
 
     const headers = { "Cache-Control": "no-store", "Pragma": "no-cache" };
     const bad = (error: string) => Response.json({ error }, { status: 400, headers });
 
+    const issue = async (botToken: string) => {
+      const exp = nowSec() + TTL_SECONDS;
+      const accessToken = await seal({ type: "access", botToken, exp });
+      const refreshToken = await seal({ type: "refresh", botToken, exp });
+      return Response.json({ access_token: accessToken, token_type: "Bearer", expires_in: TTL_SECONDS, refresh_token: refreshToken }, { headers });
+    };
+
+    if (grantType === "refresh_token") {
+      try {
+        const data = await unseal(p.refresh_token ?? "");
+        if (data.type !== "refresh" || typeof data.botToken !== "string" || Number(data.exp) < nowSec()) return bad("invalid_grant");
+        // If the bot token was reset in Discord, refreshing fails and the client must log in again.
+        try { await callDiscord(data.botToken, "GET", "/users/@me"); } catch { return bad("invalid_grant"); }
+        return await issue(data.botToken);
+      } catch { return bad("invalid_grant"); }
+    }
+
+    if (grantType !== "authorization_code") return bad("unsupported_grant_type");
+
+    const code = p.code ?? "", verifier = p.code_verifier ?? "", redirectUri = p.redirect_uri ?? "";
     try {
       const data = await unseal(code);
-      if (data.type !== "code" || Number(data.exp) < nowSec()) return bad("invalid_grant");
+      if (data.type !== "code" || typeof data.botToken !== "string" || Number(data.exp) < nowSec()) return bad("invalid_grant");
       if (redirectUri && data.redirectUri !== redirectUri) return bad("invalid_grant");
 
       const challenge = String(data.challenge ?? "");
@@ -244,8 +266,7 @@ Deno.serve(async (req) => {
       const res = await kv.atomic().check({ key: jtiKey, versionstamp: null }).set(jtiKey, true, { expireIn: 300000 }).commit();
       if (!res.ok) return bad("invalid_grant");
 
-      const accessToken = await seal({ type: "access", botToken: data.botToken, exp: nowSec() + TTL_SECONDS });
-      return Response.json({ access_token: accessToken, token_type: "Bearer", expires_in: TTL_SECONDS }, { headers });
+      return await issue(data.botToken);
     } catch { return bad("invalid_grant"); }
   }
 
@@ -257,8 +278,8 @@ Deno.serve(async (req) => {
     let botToken = "";
     try {
       const session = await unseal(bearer);
-      if (session.type !== "access" || typeof session.botToken !== "string" || Number(session.exp) < nowSec()) {
-        return new Response("Token expired", { status: 401, headers: challengeHeader });
+      if (session.type !== "access" || typeof session.botToken !== "string") {
+        return new Response("Invalid token", { status: 401, headers: challengeHeader });
       }
       botToken = session.botToken;
     } catch { return new Response("Invalid token", { status: 401, headers: challengeHeader }); }
@@ -266,7 +287,7 @@ Deno.serve(async (req) => {
     if (req.method === "GET") return new Response("MCP endpoint ready", { status: 200 });
     if (req.method === "POST") {
       const { id, method, params } = await req.json();
-      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "discord-oauth-mcp", version: "2.0.0" } } });
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "discord-oauth-mcp", version: "2.1.0" } } });
       if (method === "notifications/initialized") return new Response(null, { status: 202 });
       if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
       if (method === "tools/call") {
