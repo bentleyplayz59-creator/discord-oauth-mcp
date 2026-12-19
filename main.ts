@@ -4,6 +4,49 @@ const CODE_TTL_SECONDS = 300;
 const kv = await Deno.openKv();
 
 const TOOLS = [
+  {
+    name: "discord_api",
+    description:
+      "Full, unrestricted access to the entire Discord REST API v10. Call ANY endpoint directly with any HTTP method (GET, POST, PUT, PATCH, DELETE): messages, embeds, reactions, threads, channels, permission overwrites, roles, members, bans, kicks, nicknames, webhooks, invites, emojis, stickers, scheduled events, auto-moderation, application commands, audit logs, and guild settings. `path` is the v10 endpoint path starting with / (e.g. /guilds/123/bans/456). Use `query` for URL query parameters, `body` for the JSON body, and `reason` to set the X-Audit-Log-Reason header so the action is recorded in the audit log. For file/image uploads use discord_upload_file instead.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        method: { type: "string", enum: ["GET", "POST", "PUT", "PATCH", "DELETE"] },
+        path: { type: "string", description: "Discord API v10 path starting with /, e.g. /channels/123/messages" },
+        query: { type: "object", description: "Query parameters, serialized into the URL search string", additionalProperties: true },
+        body: { description: "JSON request body (object or array)" },
+        reason: { type: "string", description: "Audit log reason (X-Audit-Log-Reason header)" },
+      },
+      required: ["method", "path"],
+    },
+  },
+  {
+    name: "discord_upload_file",
+    description:
+      "Send a message with one or more file attachments to a Discord channel (POST /channels/{channel_id}/messages as multipart/form-data). Provide each file as base64 bytes. Optionally include message content and embeds.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        channel_id: { type: "string" },
+        content: { type: "string" },
+        embeds: { type: "array", items: { type: "object" } },
+        filename: { type: "string", description: "Single-file shortcut: file name including extension" },
+        content_base64: { type: "string", description: "Single-file shortcut: base64-encoded file bytes" },
+        content_type: { type: "string", description: "Single-file shortcut: MIME type (default application/octet-stream)" },
+        files: {
+          type: "array",
+          description: "Multiple files",
+          items: {
+            type: "object",
+            properties: { filename: { type: "string" }, content_base64: { type: "string" }, content_type: { type: "string" }, description: { type: "string" } },
+            required: ["filename", "content_base64"],
+          },
+        },
+        reason: { type: "string" },
+      },
+      required: ["channel_id"],
+    },
+  },
   { name: "discord_get_bot_info", description: "Get the connected Discord bot user profile.", inputSchema: { type: "object", properties: {} } },
   { name: "discord_list_guilds", description: "List all Discord servers (guilds) the bot is a member of.", inputSchema: { type: "object", properties: {} } },
   { name: "discord_list_channels", description: "List all channels in a Discord server.", inputSchema: { type: "object", properties: { guild_id: { type: "string" } }, required: ["guild_id"] } },
@@ -95,16 +138,73 @@ async function verifyPkce(verifier: string, challenge: string, method: string): 
   return false;
 }
 
-async function callDiscord(botToken: string, method: string, path: string, body?: unknown) {
+interface DiscordOpts {
+  reason?: string;
+  form?: FormData;
+  query?: Record<string, unknown>;
+}
+
+async function callDiscord(botToken: string, method: string, path: string, body?: unknown, opts: DiscordOpts = {}) {
   const apiBase = ["https:/", "discord.com", "api", "v10"].join("/");
-  const res = await fetch(apiBase + path, {
-    method,
-    headers: { Authorization: "Bot " + botToken, "Content-Type": "application/json", "User-Agent": "DiscordBot (https://deno.deploy, 1.0)" },
-    body: body && method !== "GET" ? JSON.stringify(body) : undefined,
-  });
+  let fullPath = path;
+  if (opts.query) {
+    const qs = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts.query)) {
+      if (v === undefined || v === null) continue;
+      if (Array.isArray(v)) for (const item of v) qs.append(k, String(item));
+      else qs.append(k, String(v));
+    }
+    const s = qs.toString();
+    if (s) fullPath += (fullPath.includes("?") ? "&" : "?") + s;
+  }
+  const headers: Record<string, string> = {
+    Authorization: "Bot " + botToken,
+    "User-Agent": "DiscordBot (https://deno.deploy, 1.0)",
+  };
+  if (opts.reason) headers["X-Audit-Log-Reason"] = encodeURIComponent(opts.reason);
+
+  let payload: BodyInit | undefined;
+  if (opts.form) {
+    payload = opts.form; // fetch sets the multipart boundary
+  } else if (body !== undefined && body !== null && method !== "GET") {
+    headers["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+
+  const res = await fetch(apiBase + fullPath, { method, headers, body: payload });
   const text = await res.text();
   if (!res.ok) throw new Error("Discord API " + res.status + ": " + text);
-  return text ? JSON.parse(text) : { success: true };
+  if (!text) return { success: true, status: res.status };
+  try { return JSON.parse(text); } catch { return { raw: text }; }
+}
+
+function decodeBase64(b64: string): Uint8Array {
+  const clean = b64.replace(/^data:[^,]*,/, "").replace(/\s+/g, "").replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(clean);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function uploadFiles(botToken: string, a: Record<string, any>) {
+  const files: Array<{ filename: string; content_base64: string; content_type?: string; description?: string }> = [];
+  if (Array.isArray(a.files)) files.push(...a.files);
+  if (a.filename && a.content_base64) files.push({ filename: a.filename, content_base64: a.content_base64, content_type: a.content_type });
+  if (!files.length) throw new Error("Provide at least one file (filename + content_base64, or files[])");
+
+  const payloadJson: Record<string, unknown> = {
+    attachments: files.map((f, i) => ({ id: i, filename: f.filename, ...(f.description ? { description: f.description } : {}) })),
+  };
+  if (a.content !== undefined) payloadJson.content = a.content;
+  if (a.embeds !== undefined) payloadJson.embeds = a.embeds;
+
+  const form = new FormData();
+  form.append("payload_json", JSON.stringify(payloadJson));
+  files.forEach((f, i) => {
+    const blob = new Blob([decodeBase64(f.content_base64)], { type: f.content_type || "application/octet-stream" });
+    form.append("files[" + i + "]", blob, f.filename);
+  });
+  return await callDiscord(botToken, "POST", "/channels/" + a.channel_id + "/messages", undefined, { form, reason: a.reason });
 }
 
 function loginPage(fields: Record<string, string>, error = ""): Response {
@@ -287,14 +387,23 @@ Deno.serve(async (req) => {
     if (req.method === "GET") return new Response("MCP endpoint ready", { status: 200 });
     if (req.method === "POST") {
       const { id, method, params } = await req.json();
-      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "discord-oauth-mcp", version: "2.1.0" } } });
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "discord-oauth-mcp", version: "3.0.0" } } });
       if (method === "notifications/initialized") return new Response(null, { status: 202 });
       if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: TOOLS } });
       if (method === "tools/call") {
         try {
           const n = params?.name, a = params?.arguments ?? {};
           let data;
-          if (n === "discord_get_bot_info") data = await callDiscord(botToken, "GET", "/users/@me");
+          if (n === "discord_api") {
+            const m = String(a.method ?? "").toUpperCase();
+            const p = String(a.path ?? "");
+            if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(m)) throw new Error("Invalid method");
+            // Path must be a plain v10 path: leading single slash, no scheme/host tricks.
+            if (!p.startsWith("/") || p.startsWith("//") || p.includes("://") || p.includes("\\")) throw new Error("path must start with a single / and be a Discord v10 endpoint path");
+            data = await callDiscord(botToken, m, p, a.body, { query: a.query, reason: a.reason });
+          }
+          else if (n === "discord_upload_file") data = await uploadFiles(botToken, a);
+          else if (n === "discord_get_bot_info") data = await callDiscord(botToken, "GET", "/users/@me");
           else if (n === "discord_list_guilds") data = await callDiscord(botToken, "GET", "/users/@me/guilds");
           else if (n === "discord_list_channels") data = await callDiscord(botToken, "GET", "/guilds/" + a.guild_id + "/channels");
           else if (n === "discord_get_messages") data = await callDiscord(botToken, "GET", "/channels/" + a.channel_id + "/messages?limit=" + (a.limit ?? 20));
